@@ -7,6 +7,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
@@ -21,8 +22,10 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.util.Log
+import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import java.io.ByteArrayOutputStream
+import kotlin.math.roundToInt
 
 /**
  * Dono da captura: VirtualDisplay -> ImageReader -> JPEG -> ScreenStreamServer.
@@ -38,7 +41,7 @@ class ScreenCaptureService : Service() {
 
     /** Quem escuta o que acontece aqui. A MainActivity se registra ao ligar. */
     interface Callback {
-        fun onReady(port: Int)
+        fun onReady(port: Int, token: String)
         fun onError(message: String)
         fun onStopped()
         fun onLeaveCallRequested()
@@ -52,6 +55,14 @@ class ScreenCaptureService : Service() {
     private var streamServer: ScreenStreamServer? = null
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
+
+    private var requestedWidth = 1280
+    private var requestedHeight = 720
+    private var activeCaptureWidth = 0
+    private var activeCaptureHeight = 0
+
+    // Reutilizado no captureThread para evitar alocar um novo buffer a cada quadro JPEG.
+    private val jpegBuffer = ByteArrayOutputStream(64 * 1024)
 
     @Volatile
     private var lastFrameAt = 0L
@@ -100,10 +111,20 @@ class ScreenCaptureService : Service() {
     }
 
     private fun irParaPrimeiroPlano() {
+        val abrirApp = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
         val notificacao = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("GreenLabs")
             .setContentText("Compartilhando a tela")
             .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setContentIntent(abrirApp)
             .setOngoing(true)
             .addAction(
                 android.R.drawable.ic_media_pause,
@@ -145,11 +166,20 @@ class ScreenCaptureService : Service() {
     }
 
     /** Só vale chamar depois de o `onCreate` ter promovido o serviço. */
-    fun startCapture(resultCode: Int, resultData: Intent, width: Int, height: Int, fps: Int) {
+    fun startCapture(
+        resultCode: Int,
+        resultData: Intent,
+        width: Int,
+        height: Int,
+        fps: Int,
+        allowedOrigin: String = ScreenStreamServer.DEFAULT_ALLOWED_ORIGIN,
+    ) {
         try {
             val projecao = projectionManager?.getMediaProjection(resultCode, resultData)
                 ?: error("getMediaProjection devolveu nulo")
             projection = projecao
+            requestedWidth = width
+            requestedHeight = height
 
             projecao.registerCallback(
                 object : MediaProjection.Callback() {
@@ -172,14 +202,19 @@ class ScreenCaptureService : Service() {
             val handler = Handler(thread.looper)
             captureHandler = handler
 
-            val leitor = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            val (displayW, displayH) = obterTamanhoRealDaTela()
+            val (captureW, captureH) = resolveCaptureSize(width, height, displayW, displayH)
+            activeCaptureWidth = captureW
+            activeCaptureHeight = captureH
+
+            val leitor = ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 2)
             leitor.setOnImageAvailableListener(::aoChegarQuadro, handler)
             imageReader = leitor
 
             virtualDisplay = projecao.createVirtualDisplay(
                 "greenlabs-screen",
-                width,
-                height,
+                captureW,
+                captureH,
                 resources.displayMetrics.densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 leitor.surface,
@@ -187,15 +222,55 @@ class ScreenCaptureService : Service() {
                 handler,
             )
 
-            val servidor = ScreenStreamServer()
+            val servidor = ScreenStreamServer(allowedOrigin = allowedOrigin)
             streamServer = servidor
-            callback?.onReady(servidor.start())
+            val porta = servidor.start()
+            callback?.onReady(porta, servidor.sessionToken)
         } catch (e: Exception) {
             Log.w(TAG, "startCapture falhou: ${e.message}")
             teardown()
             callback?.onError(e.message ?: "falha desconhecida")
             stopSelf()
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val vd = virtualDisplay ?: return
+        val handler = captureHandler ?: return
+
+        val (displayW, displayH) = obterTamanhoRealDaTela()
+        val (captureW, captureH) = resolveCaptureSize(requestedWidth, requestedHeight, displayW, displayH)
+        if (captureW == activeCaptureWidth && captureH == activeCaptureHeight) return
+
+        handler.post {
+            if (virtualDisplay !== vd) return@post
+            try {
+                val antigoLeitor = imageReader
+                val novoLeitor = ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 2)
+                novoLeitor.setOnImageAvailableListener(::aoChegarQuadro, handler)
+                vd.resize(captureW, captureH, resources.displayMetrics.densityDpi)
+                vd.surface = novoLeitor.surface
+                imageReader = novoLeitor
+                activeCaptureWidth = captureW
+                activeCaptureHeight = captureH
+                runCatching { antigoLeitor?.close() }
+            } catch (e: Exception) {
+                Log.w(TAG, "falha ao redimensionar captura apos rotacao: ${e.message}")
+            }
+        }
+    }
+
+    private fun obterTamanhoRealDaTela(): Pair<Int, Int> {
+        val wm = getSystemService(WindowManager::class.java)
+        if (wm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = wm.currentWindowMetrics.bounds
+            if (bounds.width() > 0 && bounds.height() > 0) {
+                return bounds.width() to bounds.height()
+            }
+        }
+        val dm = resources.displayMetrics
+        return dm.widthPixels to dm.heightPixels
     }
 
     private fun aoChegarQuadro(reader: ImageReader) {
@@ -211,11 +286,11 @@ class ScreenCaptureService : Service() {
             lastFrameAt = agora
 
             val bitmap = paraBitmap(imagem) ?: return
-            val jpeg = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 62, jpeg)
+            jpegBuffer.reset()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 62, jpegBuffer)
             bitmap.recycle()
 
-            streamServer?.pushFrame(jpeg.toByteArray())
+            streamServer?.pushFrame(jpegBuffer.toByteArray())
         } catch (e: Exception) {
             val agora = android.os.SystemClock.elapsedRealtime()
             if (agora - lastErrorAt >= 5000) {
@@ -246,6 +321,8 @@ class ScreenCaptureService : Service() {
         captureThread = null
         captureHandler = null
 
+        activeCaptureWidth = 0
+        activeCaptureHeight = 0
         projection = null
     }
 
@@ -269,6 +346,40 @@ class ScreenCaptureService : Service() {
          */
         @Volatile
         var callback: Callback? = null
+
+        /**
+         * Adapta as dimensoes do VirtualDisplay a orientacao e proporcao reais
+         * da tela para evitar achatamento ou tarjas pretas (letterboxing),
+         * respeitando o teto solicitado e arredondando para dimensoes pares.
+         */
+        internal fun resolveCaptureSize(
+            requestedWidth: Int,
+            requestedHeight: Int,
+            displayWidth: Int,
+            displayHeight: Int,
+        ): Pair<Int, Int> {
+            val safeReqW = requestedWidth.coerceIn(240, 1280)
+            val safeReqH = requestedHeight.coerceIn(240, 1280)
+            if (displayWidth <= 0 || displayHeight <= 0) {
+                return (safeReqW and 1.inv()) to (safeReqH and 1.inv())
+            }
+
+            val isPortrait = displayHeight > displayWidth
+            val maxLongEdge = maxOf(safeReqW, safeReqH)
+            val maxShortEdge = minOf(safeReqW, safeReqH)
+            val maxW = if (isPortrait) maxShortEdge else maxLongEdge
+            val maxH = if (isPortrait) maxLongEdge else maxShortEdge
+
+            val scale = minOf(
+                maxW.toDouble() / displayWidth.toDouble(),
+                maxH.toDouble() / displayHeight.toDouble(),
+                1.0,
+            )
+
+            val w = ((displayWidth * scale).roundToInt().coerceAtLeast(240) and 1.inv())
+            val h = ((displayHeight * scale).roundToInt().coerceAtLeast(240) and 1.inv())
+            return w to h
+        }
 
         /**
          * As linhas do ImageReader costumam vir com folga alem de `largura * 4`

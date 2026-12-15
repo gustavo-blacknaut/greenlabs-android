@@ -8,7 +8,10 @@ import java.io.PushbackInputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
@@ -23,7 +26,10 @@ import java.util.concurrent.atomic.AtomicReference
  * dos dois lados que um multipart/x-mixed-replace de verdade, e o JavaScript ja
  * conhece este formato de quando le o audio.
  */
-internal class ScreenStreamServer {
+internal class ScreenStreamServer(
+    private val allowedOrigin: String = DEFAULT_ALLOWED_ORIGIN,
+    val sessionToken: String = UUID.randomUUID().toString(),
+) {
 
     private var socket: ServerSocket? = null
     private var acceptThread: Thread? = null
@@ -101,9 +107,15 @@ internal class ScreenStreamServer {
             client.tcpNoDelay = true
             val entrada = PushbackInputStream(client.getInputStream(), 1)
 
-            // O pedido em si nao importa - existe uma rota so - mas precisa ser
-            // consumido antes de a resposta poder ser escrita.
-            var headerBytes = 0
+            val requestLine = readLine(entrada)
+            if (requestLine.isNullOrEmpty()) {
+                connections.remove(client)
+                runCatching { client.close() }
+                return
+            }
+
+            // Consome o restante dos cabecalhos antes de escrever a resposta.
+            var headerBytes = requestLine.length
             while (true) {
                 val linha = readLine(entrada) ?: break
                 headerBytes += linha.length
@@ -112,6 +124,24 @@ internal class ScreenStreamServer {
             }
 
             val saida = client.getOutputStream()
+            val target = requestLine.split(" ").getOrNull(1).orEmpty()
+
+            if (!isAuthorized(target, sessionToken)) {
+                saida.write(
+                    (
+                        "HTTP/1.1 403 Forbidden\r\n" +
+                            "Content-Type: text/plain\r\n" +
+                            "Access-Control-Allow-Origin: $allowedOrigin\r\n" +
+                            "Cache-Control: no-store\r\n" +
+                            "Connection: close\r\n\r\n" +
+                            "Forbidden"
+                        ).toByteArray(StandardCharsets.US_ASCII),
+                )
+                saida.flush()
+                connections.remove(client)
+                runCatching { client.close() }
+                return
+            }
 
             // A pagina e servida de 127.0.0.1:<porta dos assets> e este fluxo
             // vive em outra porta - origem diferente, para o navegador. Sem
@@ -121,7 +151,7 @@ internal class ScreenStreamServer {
                 (
                     "HTTP/1.1 200 OK\r\n" +
                         "Content-Type: application/octet-stream\r\n" +
-                        "Access-Control-Allow-Origin: *\r\n" +
+                        "Access-Control-Allow-Origin: $allowedOrigin\r\n" +
                         "Cache-Control: no-store\r\n" +
                         "Connection: close\r\n\r\n"
                     ).toByteArray(StandardCharsets.US_ASCII),
@@ -195,8 +225,49 @@ internal class ScreenStreamServer {
         out.flush()
     }
 
-    private companion object {
-        const val TAG = "GreenLabsScreen"
+    companion object {
+        private const val TAG = "GreenLabsScreen"
+        const val DEFAULT_ALLOWED_ORIGIN = "http://127.0.0.1:47869"
+
+        /**
+         * Aceita `/stream?token=<token>` ou `/<token>/stream` (usado pelo bundle web
+         * que monta `http://127.0.0.1:${portAndToken}/stream`).
+         */
+        internal fun isAuthorized(target: String, expectedToken: String): Boolean {
+            if (expectedToken.isEmpty() || target.isEmpty()) return false
+            val path = target.substringBefore('?')
+            val query = target.substringAfter('?', "")
+
+            val provided = when {
+                path == "/stream" -> extractQueryToken(query)
+                path.startsWith("/") && path.endsWith("/stream") -> {
+                    val segment = path.removePrefix("/").removeSuffix("/stream")
+                    if ('/' in segment) null else decodeToken(segment)
+                }
+                else -> null
+            } ?: return false
+
+            return MessageDigest.isEqual(
+                provided.toByteArray(StandardCharsets.UTF_8),
+                expectedToken.toByteArray(StandardCharsets.UTF_8),
+            )
+        }
+
+        private fun extractQueryToken(query: String): String? {
+            if (query.isEmpty()) return null
+            for (part in query.split('&')) {
+                val eq = part.indexOf('=')
+                if (eq <= 0) continue
+                val key = part.substring(0, eq)
+                if (key == "token") {
+                    return decodeToken(part.substring(eq + 1))
+                }
+            }
+            return null
+        }
+
+        private fun decodeToken(raw: String): String? =
+            runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrNull()
 
         /** Le uma linha do cabecalho HTTP. Nulo quando o fluxo acaba. */
         fun readLine(entrada: PushbackInputStream): String? {

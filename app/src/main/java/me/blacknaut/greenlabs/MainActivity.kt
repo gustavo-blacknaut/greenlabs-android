@@ -37,6 +37,7 @@ import java.io.IOException
 class MainActivity : AppCompatActivity() {
 
     private var server: AssetHttpServer? = null
+    private var assetServerOrigin: String = ScreenStreamServer.DEFAULT_ALLOWED_ORIGIN
     private lateinit var webView: WebView
     private lateinit var rootContainer: FrameLayout
 
@@ -59,6 +60,14 @@ class MainActivity : AppCompatActivity() {
         ::aoResponderCaptura,
     )
 
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) {
+        // A notificacao nao e obrigatoria para a captura funcionar; o importante
+        // e aguardar o dialogo fechar antes de abrir o pedido de MediaProjection.
+        launchScreenCapturePrompt()
+    }
+
     // Tipo explicito: o objeto se referencia por dentro (no onLeaveCallRequested),
     // e sem a anotacao o compilador entra em inferencia recursiva.
     private val screenConnection: ServiceConnection = object : ServiceConnection {
@@ -68,19 +77,27 @@ class MainActivity : AppCompatActivity() {
             screenServiceBound = true
 
             ScreenCaptureService.callback = object : ScreenCaptureService.Callback {
-                override fun onReady(port: Int) = runOnUiThread {
-                    evalJs("window.__glScreenReady && window.__glScreenReady($port)")
+                override fun onReady(port: Int, token: String) = runOnUiThread {
+                    setKeepScreenOnInternal(true)
+                    evalJs("window.__glScreenReady && window.__glScreenReady(${paraJs("$port/$token")})")
                 }
 
                 override fun onError(message: String) = runOnUiThread {
+                    setKeepScreenOnInternal(false)
                     evalJs("window.__glScreenError && window.__glScreenError(${paraJs(message)})")
                 }
 
                 override fun onStopped() = runOnUiThread {
+                    setKeepScreenOnInternal(false)
                     evalJs("window.__glScreenStopped && window.__glScreenStopped()")
+                    if (screenServiceBound) {
+                        runCatching { unbindService(this@MainActivity.screenConnection) }
+                        screenServiceBound = false
+                    }
                 }
 
                 override fun onLeaveCallRequested() = runOnUiThread {
+                    setKeepScreenOnInternal(false)
                     evalJs("window.__glScreenStopped && window.__glScreenStopped()")
                     evalJs("window.__glLeaveCall && window.__glLeaveCall()")
                     if (screenServiceBound) {
@@ -91,7 +108,14 @@ class MainActivity : AppCompatActivity() {
             }
 
             val dados = pendingResultData ?: return
-            servico.startCapture(pendingResultCode, dados, pendingWidth, pendingHeight, pendingFps)
+            servico.startCapture(
+                pendingResultCode,
+                dados,
+                pendingWidth,
+                pendingHeight,
+                pendingFps,
+                assetServerOrigin,
+            )
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -110,7 +134,6 @@ class MainActivity : AppCompatActivity() {
         // conteudo desenha sob as barras do sistema, e o tamanho real delas vai
         // para a pagina pelo ouvinte de insets abaixo.
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         projectionManager =
             getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -249,9 +272,28 @@ class MainActivity : AppCompatActivity() {
         try {
             val servidor = AssetHttpServer(assets)
             server = servidor
-            webView.loadUrl("${servidor.start()}/index.html")
+            val origin = servidor.start()
+            assetServerOrigin = origin
+            webView.loadUrl("$origin/index.html")
         } catch (e: IOException) {
             Toast.makeText(this, "Falha ao iniciar: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun launchScreenCapturePrompt() {
+        val intent = projectionManager?.createScreenCaptureIntent()
+        if (intent != null) {
+            screenCaptureLauncher.launch(intent)
+        } else {
+            evalJs("window.__glScreenError && window.__glScreenError('MediaProjection indisponível')")
+        }
+    }
+
+    private fun setKeepScreenOnInternal(active: Boolean) {
+        if (active) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
@@ -271,6 +313,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun pararCompartilhamento() {
+        setKeepScreenOnInternal(false)
         if (screenServiceBound) {
             runCatching { screenService?.stopCapture() }
             runCatching { unbindService(screenConnection) }
@@ -342,19 +385,21 @@ class MainActivity : AppCompatActivity() {
                         Manifest.permission.POST_NOTIFICATIONS,
                     ) != PackageManager.PERMISSION_GRANTED
                 ) {
-                    ActivityCompat.requestPermissions(
-                        this@MainActivity,
-                        arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                        REQ_NOTIFICACOES,
-                    )
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    launchScreenCapturePrompt()
                 }
-                projectionManager?.createScreenCaptureIntent()?.let(screenCaptureLauncher::launch)
             }
         }
 
         @JavascriptInterface
         fun stopScreenCapture() {
             runOnUiThread(::pararCompartilhamento)
+        }
+
+        @JavascriptInterface
+        fun setKeepScreenOn(active: Boolean) {
+            runOnUiThread { setKeepScreenOnInternal(active) }
         }
     }
 
@@ -387,7 +432,6 @@ class MainActivity : AppCompatActivity() {
 
     private companion object {
         const val REQ_PERMISSOES = 1001
-        const val REQ_NOTIFICACOES = 1002
 
         /** O mesmo fundo do CSS da pagina, para nao piscar branco ao abrir. */
         const val FUNDO = 0xFF05070A.toInt()
