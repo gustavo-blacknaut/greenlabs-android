@@ -91,7 +91,7 @@ internal class AssetHttpServer(private val assets: AssetManager) {
                 // antes de a resposta poder ser escrita.
                 var headerBytes = 0
                 while (true) {
-                    val linha = readLine(entrada) ?: break
+                    val linha = readLine(entrada) ?: return
                     headerBytes += linha.length
                     if (headerBytes > 32768) throw IOException("cabecalho muito grande")
                     if (linha.isEmpty()) break
@@ -176,15 +176,16 @@ internal class AssetHttpServer(private val assets: AssetManager) {
         fun readLine(entrada: PushbackInputStream): String? {
             val buffer = ByteArrayOutputStream()
             var b = entrada.read()
+            var bytes = 0
 
             while (b != -1) {
                 if (b == '\n'.code) break
+                if (++bytes > 8192) throw IOException("cabecalho HTTP muito grande")
                 if (b != '\r'.code) buffer.write(b)
-                if (buffer.size() > 8192) throw IOException("cabecalho HTTP muito grande")
                 b = entrada.read()
             }
 
-            if (b == -1 && buffer.size() == 0) return null
+            if (b == -1) return null
             return buffer.toString("UTF-8")
         }
 
