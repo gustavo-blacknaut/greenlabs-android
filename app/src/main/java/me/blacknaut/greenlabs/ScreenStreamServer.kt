@@ -68,7 +68,9 @@ internal class ScreenStreamServer(
     }
 
     fun stop() {
-        running = false
+        synchronized(connections) {
+            running = false
+        }
         for (viewer in clients.values) {
             viewer.latestFrame.set(null)
             viewer.worker?.interrupt()

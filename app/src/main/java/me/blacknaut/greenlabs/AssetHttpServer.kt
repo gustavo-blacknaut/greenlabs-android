@@ -65,6 +65,11 @@ internal class AssetHttpServer(private val assets: AssetManager) {
             try {
                 val client = socket?.accept() ?: break
                 connections.add(client)
+                if (!running) {
+                    connections.remove(client)
+                    runCatching { client.close() }
+                    break
+                }
                 try {
                     workers.execute { handle(client) }
                 } catch (_: RejectedExecutionException) {
