@@ -192,6 +192,11 @@ class MainActivity : AppCompatActivity() {
         webView.addJavascriptInterface(ScreenBridge(), "greenlabsMobile")
 
         webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: android.webkit.WebResourceRequest): Boolean {
+                val url = request.url
+                return "${url.scheme}://${url.authority}" != assetServerOrigin
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 // Carregar apaga o documento, e com ele as variaveis de CSS. Sem
                 // reenviar, a pagina volta desenhando sob as barras.
@@ -201,6 +206,10 @@ class MainActivity : AppCompatActivity() {
 
         webView.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest) {
+                if (request.origin.toString().trimEnd('/') != assetServerOrigin) {
+                    request.deny()
+                    return
+                }
                 // A pagina so pede camera e microfone; o resto e negado.
                 val permitidos = request.resources.filter {
                     it == PermissionRequest.RESOURCE_VIDEO_CAPTURE ||
@@ -274,6 +283,7 @@ class MainActivity : AppCompatActivity() {
             server = servidor
             val origin = servidor.start()
             assetServerOrigin = origin
+            SenhaSegura.instalar(webView, origin)
             webView.loadUrl("$origin/index.html")
         } catch (e: IOException) {
             Toast.makeText(this, "Falha ao iniciar: ${e.message}", Toast.LENGTH_LONG).show()
